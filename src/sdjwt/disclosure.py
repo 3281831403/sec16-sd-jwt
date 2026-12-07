@@ -97,6 +97,8 @@ def disclosure_digest(disclosure):
     if NAME.match(name) is None:
         _fail()
     value = _text(body["value"], 64)
+    if any(not 0x20 <= ord(char) <= 0x7E for char in value):
+        _fail()
     return hashlib.sha256(
         "{}.{}.{}".format(salt, name, value).encode("ascii")
     ).hexdigest()[:32]
@@ -156,20 +158,20 @@ def check_issuer(parsed, issuer_jwt):
     if parsed.get("state") != "parsed":
         return parsed
     envelope = _object(issuer_jwt, ("header", "payload"))
-    head = _object(envelope["header"], ("alg",), ("typ",))
-    if head.get("typ", "JWT") != "JWT":
+    head = _exact(envelope["header"], ("alg", "typ"))
+    if head["typ"] != "JWT":
         _fail()
     if head["alg"] not in parsed["algs"]:
         _fail()
     payload = _exact(envelope["payload"], ("iss", "_sd_alg", "_sd"))
-    if payload["iss"].lower() != parsed["issuer"].lower():
+    if payload["iss"] != parsed["issuer"]:
         return _skip("issuer", "issuer")
     if payload["_sd_alg"] != DIGEST_ALG:
         _fail()
     listed = []
     for item in _items(payload["_sd"], 1, parsed["max_disclosures"]):
         digest = _text(item, 32, 32)
-        if DIGEST.match(digest) is None:
+        if DIGEST.match(digest) is None or digest in listed:
             _fail()
         listed.append(digest)
     state = dict(parsed)
@@ -189,13 +191,17 @@ def check_disclosures(issued, disclosures):
     """Check that every disclosure is listed and no name repeats."""
     if issued.get("state") != "issued":
         return issued
-    entries = _items(disclosures, 1, issued["max_disclosures"] + 1)
+    entries = _items(disclosures, 1, issued["max_disclosures"])
     names = []
     digests = []
     values = {}
     for raw in entries:
         body = _exact(raw, ("salt", "name", "value"))
         digest = disclosure_digest(body)
+        if body["name"] in names:
+            return _skip("disclose", "duplicate")
+        if digest not in issued["listed"]:
+            return _skip("disclose", "unlisted")
         names.append(body["name"])
         digests.append(digest)
         values[body["name"]] = body["value"]
@@ -217,7 +223,7 @@ def check_binding(disclosed, binding, now):
     """Check the key binding JWT, including the canonical disclosure hash."""
     if disclosed.get("state") != "disclosed":
         return disclosed
-    missing = [name for name in disclosed["required"][:1] if name not in disclosed["names"]]
+    missing = [name for name in disclosed["required"] if name not in disclosed["names"]]
     if missing:
         return _skip("disclose", "required")
     envelope = _object(binding, ("header", "payload"))
@@ -231,19 +237,19 @@ def check_binding(disclosed, binding, now):
         if B64.match(_text(jwk[name], 43, 43)) is None:
             _fail()
     body = _exact(envelope["payload"], ("aud", "nonce", "iat", "sd_hash"))
-    if body["aud"].lower() != disclosed["audience"].lower():
+    if body["aud"] != disclosed["audience"]:
         return _skip("binding", "audience")
     stamp = _int(now, 0, 10 ** 9)
     issued = _int(body["iat"], 0, 10 ** 9)
     if issued > stamp + PROOF_SKEW:
         return _skip("binding", "future")
-    if issued < stamp - PROOF_MAX - 3600:
+    if issued < stamp - PROOF_MAX:
         return _skip("binding", "stale")
     nonce = _text(body["nonce"], 64, 32)
     if NONCE.match(nonce) is None:
         _fail()
     expected = hashlib.sha256(
-        "|".join(disclosed["digests"]).encode("ascii")
+        "|".join(sorted(disclosed["digests"])).encode("ascii")
     ).hexdigest()[:32]
     if body["sd_hash"] != expected:
         return _skip("binding", "sd_hash")
@@ -278,7 +284,6 @@ def render(bound):
         "claims": claims,
         "holder": "pk_" + bound["jkt"],
         "disclosed": list(bound["names"]),
-        "digest_alg": DIGEST_ALG,
     }
 
 
